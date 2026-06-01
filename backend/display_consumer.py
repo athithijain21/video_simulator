@@ -1,68 +1,45 @@
-"""
-display_consumer.py
-===================
-OS Concept Demonstrated: Consumer Thread (Producer-Consumer)
-
-ConsumerThread reads frames from the shared ring buffer at MEDIUM
-priority and exposes the latest frame to API consumers (HTTP clients).
-"""
-
-from __future__ import annotations
-
+import cv2
 import threading
 import time
-from typing import Any, Dict, Optional
+from master_clock import master_clock
 
-from ring_buffer import RingBuffer
-from scheduler import GLOBAL_SCHEDULER, Priority, ThreadState
-from sync_primitives import GLOBAL_MUTEX
+SYNC_THRESHOLD = 0.040  # 40ms tolerance
 
+class DisplayConsumer(threading.Thread):
+    def __init__(self, video_buffer, audio_buffer):
+        super().__init__(daemon=True)
+        self.video_buffer = video_buffer
+        self.audio_buffer = audio_buffer
+        self.running = False
+        self.frames_displayed = 0
+        self.frames_dropped = 0
 
-class ConsumerThread(threading.Thread):
-    """Display/consumer thread (MEDIUM priority)."""
+    def run(self):
+        self.running = True
+        while self.running:
+            v_item = self.video_buffer.read(timeout=0.033)
+            if v_item is None:
+                continue
 
-    NAME = "ConsumerThread-Display"
+            v_ts, frame = v_item
+            av_diff = master_clock.get_av_diff()
 
-    def __init__(self, buffer: RingBuffer) -> None:
-        super().__init__(name=self.NAME, daemon=True)
-        self.buffer = buffer
-        self._stop_event = threading.Event()
-        self._latest_frame: Optional[Dict[str, Any]] = None
-        self._latest_lock = threading.Lock()
-        self.frames_consumed: int = 0
-        self.last_consumed_at: float = 0.0
-        GLOBAL_SCHEDULER.register(self.NAME, Priority.MEDIUM)
+            if av_diff > SYNC_THRESHOLD:
+                # Video too far ahead — wait for audio to catch up
+                time.sleep(av_diff - SYNC_THRESHOLD)
 
-    def stop(self) -> None:
-        self._stop_event.set()
-        GLOBAL_SCHEDULER.set_state(self.NAME, ThreadState.BLOCKED)
+            elif av_diff < -SYNC_THRESHOLD:
+                # Audio ahead — drop this video frame to catch up
+                self.frames_dropped += 1
+                continue
 
-    def get_current_frame(self) -> Optional[Dict[str, Any]]:
-        with self._latest_lock:
-            return self._latest_frame
+            # Display the frame
+            cv2.imshow("Synchronized Output", frame)
+            self.frames_displayed += 1
 
-    def run(self) -> None:
-        GLOBAL_SCHEDULER.set_state(self.NAME, ThreadState.RUNNING)
-        while not self._stop_event.is_set():
-            try:
-                GLOBAL_MUTEX.acquire(timeout=0.1)
-                try:
-                    frame = self.buffer.consume()
-                finally:
-                    GLOBAL_MUTEX.release()
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
 
-                if frame is not None:
-                    with self._latest_lock:
-                        self._latest_frame = frame
-                    self.frames_consumed += 1
-                    self.last_consumed_at = time.time()
-                    GLOBAL_SCHEDULER.tick_cpu(self.NAME, 0.001)
-                else:
-                    GLOBAL_SCHEDULER.set_state(self.NAME, ThreadState.WAITING)
-                    time.sleep(0.02)
-                    GLOBAL_SCHEDULER.set_state(self.NAME, ThreadState.RUNNING)
-
-                time.sleep(0.033)  # ~30fps consume rate
-            except Exception:
-                time.sleep(0.05)
-        GLOBAL_SCHEDULER.set_state(self.NAME, ThreadState.BLOCKED)
+    def stop(self):
+        self.running = False
+        cv2.destroyAllWindows()
